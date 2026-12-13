@@ -1,6 +1,6 @@
 # termux-new-tab
 
-Open unlimited Termux tabs beyond the hardcoded 8-session UI limit directly from any shell — with built-in per-tab RAM optimization and killed-tab auto-recovery. No root, no ADB, no `tmux` required.
+Open unlimited Termux tabs beyond the hardcoded 8-session UI limit directly from any shell — with built-in per-tab RAM optimization for every tab. No root, no ADB, no `tmux` required.
 
 ## Why
 
@@ -16,7 +16,7 @@ Run inside **Termux** on Android (installs to `$PREFIX/bin/termux` so it works a
 curl -fsSL https://raw.githubusercontent.com/samperez10/termux-new-tab/main/install.sh | bash
 ```
 
-Uninstall (removes `termux` and restores Termux defaults):
+Uninstall (removes `termux` and restores stock Termux defaults):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/samperez10/termux-new-tab/main/install.sh | bash -s -- --uninstall
@@ -33,8 +33,6 @@ termux new-tab -c 3                         # Open 3 tabs at once
 termux new-tab -d ~/projects/app -n "app"   # Open in a specific directory
 termux new-tab -n "logs" --reuse            # Focus existing tab by name, or create it
 termux new-tab -n "top" -- top              # Run a command inside a new tab
-termux recover                              # Manually restore Android-killed tabs
-termux recover --clear                      # Discard saved killed tabs
 termux reset                                # Revert RAM optimizations to stock Termux defaults
 ```
 
@@ -51,24 +49,30 @@ termux reset                                # Revert RAM optimizations to stock 
 | `-q, --quiet` | Suppress output on success |
 | `-- <cmd> [args...]` | Run a command inside the new tab |
 
-## Built-In Optimization & Auto-Recovery
+## Built-In Per-Tab RAM Optimization
 
 Bundled automatically by `install.sh` for **every Termux tab (including Tab #1)** without slowing down AI agents or touching `~/.bashrc`:
 
-- **50% less Termux Java heap per tab:** Sets `terminal-transcript-rows = 1000` (down from `2000`, still ~25–30 screens of scrollback) and `delete-tmpdir-files-older-than-x-days-on-exit = 1` in `~/.termux/termux.properties` (skipped if you already set them).
+- **50% less Termux Java heap per tab:** Sets `terminal-transcript-rows = 1000` (down from `2000`, still ~25–30 screens of scrollback) and `delete-tmpdir-files-older-than-x-days-on-exit = 1` in `~/.termux/termux.properties` (skipped if you already configured them).
 - **Lower agent RAM fragmentation:** Installs `$PREFIX/etc/profile.d/termux-new-tab.sh` setting `MALLOC_ARENA_MAX=2` (reduces glibc arena bloat in multi-threaded tools/agents) and deduplicated shell history (`HISTCONTROL=ignoreboth:erasedups`).
-- **Single-process `-d` tabs & lazy `-b` tabs:** `-d` launches a single interactive `bash` process directly, and `-b` tabs wait to fork `bash` until you tap them.
-- **Zero-daemon `SIGKILL` auto-recovery:** Tracks each tab's name and folder with zero background daemons. Tabs closed normally with `exit` are removed; if Android kills Termux (`signal 9`), reopening Termux automatically restores the killed tabs lazily in the sidebar (`-b`).
+- **Single-process `-d` & lazy `-b` tabs:** `-d` launches a single interactive `bash` process directly, and `-b` tabs wait to fork `bash` until you tap them.
 - **Easy revert:** Run `termux reset` anytime to restore stock Termux defaults while keeping `termux new-tab` installed.
 
-## Preventing Android Tab Kills (Android 12+)
+## Preventing Android Tab Kills (`signal 9`)
 
-Non-root scripts cannot change Android OS settings. To prevent Android from killing background tabs (`signal 9`):
+Android 12+ enforces a device-wide 32-process Phantom Process Killer and background battery limits that non-root scripts cannot change. To stop Android from killing Termux tabs:
 
-1. **Settings → Apps → Termux → Battery → Unrestricted**
-2. **Settings → Developer options → Disable child process restrictions → ON**  
-   *(If you keep Developer options OFF for banking apps, apply once via ADB instead—it persists across reboots:*  
-   `adb shell device_config set_sync_disabled_for_tests persistent && adb shell device_config put activity_manager max_phantom_processes 2147483647` *)*
+1. **Settings → Apps → Termux → Battery → Unrestricted** *(does not require Developer options)*
+2. **Disable Android's Phantom Process Killer** *(device-wide setting; pick one)*:
+   - **Android 14+ toggle:** **Settings → Developer options → Disable child process restrictions → ON**
+   - **Android 12L–16 via ADB** *(persists across reboots even with Developer options turned back OFF)*:
+     ```bash
+     adb shell "settings put global settings_enable_monitor_phantom_procs false"
+     ```
+   - **Original Android 12 via ADB:**
+     ```bash
+     adb shell "/system/bin/device_config set_sync_disabled_for_tests persistent && /system/bin/device_config put activity_manager max_phantom_processes 2147483647"
+     ```
 
 ## How It Works
 

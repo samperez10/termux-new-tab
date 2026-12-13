@@ -59,7 +59,6 @@ apply_termux_properties() {
     mkdir -p -- "$props_dir"
     [[ -f "$props_file" ]] || : > "$props_file"
 
-    # Remove any previous managed block so re-running install.sh is idempotent
     strip_props_block "$props_file"
 
     local -a entries=()
@@ -145,18 +144,19 @@ fi
 
 chmod 0755 -- "$TARGET_BIN"
 chmod 0644 -- "$TARGET_HOOK"
+[[ -d "$CACHE_DIR" ]] && rm -rf -- "$CACHE_DIR"
 apply_termux_properties
 
 cat <<EOF
 Installed:
   - ${TARGET_BIN}
-  - ${TARGET_HOOK} (per-tab RAM optimization + auto-recovery for all tabs)
+  - ${TARGET_HOOK} (per-tab RAM optimization for all tabs, including Tab #1)
   - ${PROPS_FILE} (terminal-transcript-rows = 1000, auto tmp cleanup)
 
 Try it now:  termux new-tab
 Revert opts: termux reset
 
-Tip (Android 12+): To stop Android from killing tabs with signal 9:
+Tip (Android 12+): To prevent Android from killing tabs (signal 9):
   1. Settings -> Apps -> Termux -> Battery -> Unrestricted
-  2. Settings -> Developer options -> Disable child process restrictions -> ON
+  2. Disable Phantom Process Killer (see README for Developer Options or ADB)
 EOF
