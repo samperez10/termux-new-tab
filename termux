@@ -1,16 +1,21 @@
 #!/data/data/com.termux/files/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
+SESS_DIR="${HOME}/.cache/termux-new-tab/sessions"
 
 usage() {
     cat <<'EOF'
 Usage:
   termux new-tab [options] [-- <command> [args...]]
+  termux recover [--clear | --dry-run]
+  termux reset
   termux --help | --version
 
 Subcommands:
   new-tab, nt, tab    Open a new Termux tab (bypasses the 8-tab UI limit)
+  recover             Restore tabs killed by Android (opens lazily in background)
+  reset               Revert Termux RAM optimizations back to stock defaults
   help                Show this help message
   version             Show version
 
@@ -25,6 +30,11 @@ Options for new-tab:
   -q, --quiet            Suppress output on success
   -h, --help             Show this help message
 
+Options for recover:
+      --dry-run          List killed tabs that would be restored without opening
+      --clear            Discard saved killed tabs without restoring
+  -q, --quiet            Suppress output
+
 Examples:
   termux new-tab
   termux new-tab -n "server"
@@ -33,6 +43,8 @@ Examples:
   termux new-tab -d ~/projects/my-app -n "my-app"
   termux new-tab -n "logs" --reuse
   termux new-tab -n "monitor" -- top
+  termux recover
+  termux reset
 EOF
 }
 
@@ -66,6 +78,27 @@ resolve_user_id() {
         ''|*[!0-9]*|0[0-9]*) uid="0" ;;
     esac
     printf '%s' "$uid"
+}
+
+make_tab_rcfile() {
+    local prefix="$1"
+    local tab_name="$2"
+    local abs_dir="$3"
+    local tmp_dir="${TMPDIR:-${prefix}/tmp}"
+    mkdir -p -- "$tmp_dir"
+    local rc_file
+    rc_file="$(mktemp "${tmp_dir}/termux-rc.XXXXXX")"
+    {
+        printf 'rm -f -- %q\n' "$rc_file"
+        if [[ -n "$tab_name" ]]; then
+            printf 'export TERMUX_TAB_NAME=%q\n' "$tab_name"
+        fi
+        printf '[ -r %q ] && . %q\n' "${prefix}/etc/profile" "${prefix}/etc/profile"
+        if [[ -n "$abs_dir" ]]; then
+            printf 'cd -- %q\n' "$abs_dir"
+        fi
+    } > "$rc_file"
+    printf '%s' "$rc_file"
 }
 
 cmd_new_tab() {
@@ -162,9 +195,13 @@ cmd_new_tab() {
     user_id="$(resolve_user_id)"
     local prefix="${PREFIX:-/data/data/com.termux/files/usr}"
     local bash_bin="${prefix}/bin/bash"
+    local is_bash_shell=0
+    case "${SHELL:-$bash_bin}" in
+        */bash) [[ -x "$bash_bin" ]] && is_bash_shell=1 ;;
+    esac
 
-    local data_uri=""
-    local esa_args=""
+    local static_data_uri=""
+    local static_esa_args=""
 
     if ((${#exec_cmd[@]} > 0)); then
         local cmd_bin="${exec_cmd[0]}"
@@ -182,30 +219,35 @@ cmd_new_tab() {
         fi
 
         if [[ -n "$resolved_bin" ]]; then
-            data_uri="file://${resolved_bin}"
+            static_data_uri="file://${resolved_bin}"
             if ((${#exec_cmd[@]} > 1)); then
-                esa_args="$(join_esa_args "${exec_cmd[@]:1}")"
+                static_esa_args="$(join_esa_args "${exec_cmd[@]:1}")"
             fi
         else
-            # Fallback to login bash for shell builtins, aliases, or expressions
-            data_uri="file://${bash_bin}"
+            static_data_uri="file://${bash_bin}"
             local quoted_cmd=""
             printf -v quoted_cmd '%q ' "${exec_cmd[@]}"
-            esa_args="$(join_esa_args "-lc" "${quoted_cmd% }")"
+            static_esa_args="$(join_esa_args "-lc" "${quoted_cmd% }")"
         fi
-    elif [[ -n "$abs_dir" && "$failsafe" -eq 0 && -x "$bash_bin" ]]; then
-        # Launch interactive bash that sources profile/bashrc then lands in abs_dir
-        # (preserves custom --dir even when ~/.bashrc has a default 'cd' line)
-        data_uri="file://${bash_bin}"
-        local rc_helper='target="$1"; bash --rcfile <(printf "[ -r %q ] && . %q; cd -- %q" "$PREFIX/etc/profile" "$PREFIX/etc/profile" "$target") -i'
-        esa_args="$(join_esa_args "-c" "$rc_helper" "_" "$abs_dir")"
     fi
 
-    local i tab_name am_out
+    local i tab_name am_out data_uri esa_args rc_file
     for ((i = 1; i <= count; i++)); do
         tab_name="$name"
         if [[ -n "$name" && "$count" -gt 1 && "$reuse" -eq 0 ]]; then
             tab_name="${name}-${i}"
+        fi
+
+        data_uri="$static_data_uri"
+        esa_args="$static_esa_args"
+
+        # Single-process interactive bash launcher when custom --dir or --name needs preserving
+        if [[ -z "$data_uri" && "$failsafe" -eq 0 && -x "$bash_bin" ]]; then
+            if [[ -n "$abs_dir" ]] || [[ -n "$tab_name" && "$is_bash_shell" -eq 1 ]]; then
+                rc_file="$(make_tab_rcfile "$prefix" "$tab_name" "$abs_dir")"
+                data_uri="file://${bash_bin}"
+                esa_args="$(join_esa_args "--rcfile" "$rc_file" "-i")"
+            fi
         fi
 
         local -a am_cmd=(
@@ -267,6 +309,160 @@ cmd_new_tab() {
     fi
 }
 
+cmd_recover() {
+    local auto_mode=0
+    local clear_only=0
+    local dry_run=0
+    local quiet=0
+
+    while (($# > 0)); do
+        case "$1" in
+            --auto) auto_mode=1; shift ;;
+            --clear) clear_only=1; shift ;;
+            --dry-run) dry_run=1; shift ;;
+            -q|--quiet) quiet=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "unknown option '$1' for recover" ;;
+        esac
+    done
+
+    [[ -d "$SESS_DIR" ]] || {
+        ((quiet == 0 && auto_mode == 0)) && printf 'No killed tabs to recover.\n'
+        return 0
+    }
+
+    local lock_dir="${SESS_DIR}/.recover.lock"
+    if ! mkdir "$lock_dir" 2>/dev/null; then
+        return 0
+    fi
+    _RECOVER_LOCK_DIR="$lock_dir"
+    trap 'rmdir -- "${_RECOVER_LOCK_DIR:-}" 2>/dev/null || true; trap - RETURN' RETURN
+
+    local -a dead_files=()
+    local -a dead_names=()
+    local -a dead_dirs=()
+    local f pid tab_name tab_dir
+
+    for f in "${SESS_DIR}"/*; do
+        [[ -f "$f" ]] || continue
+        pid="${f##*/}"
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if kill -0 "$pid" 2>/dev/null; then
+            continue
+        fi
+        tab_name=""
+        tab_dir=""
+        {
+            IFS= read -r tab_name || true
+            IFS= read -r tab_dir || true
+        } < "$f"
+        dead_files+=("$f")
+        dead_names+=("$tab_name")
+        dead_dirs+=("$tab_dir")
+    done
+
+    local total="${#dead_files[@]}"
+    if ((total == 0)); then
+        ((quiet == 0 && auto_mode == 0)) && printf 'No killed tabs to recover.\n'
+        return 0
+    fi
+
+    if ((clear_only == 1)); then
+        rm -f -- "${dead_files[@]}"
+        ((quiet == 0)) && printf 'Cleared %d saved tab(s).\n' "$total"
+        return 0
+    fi
+
+    # In --auto mode (Tab #1 startup), skip 1 tab (preferring an unnamed one) since Tab #1 is already open
+    local skip_idx=-1
+    if ((auto_mode == 1)); then
+        local idx
+        for ((idx = 0; idx < total; idx++)); do
+            if [[ -z "${dead_names[$idx]}" ]]; then
+                skip_idx="$idx"
+                break
+            fi
+        done
+        if ((skip_idx < 0)); then
+            skip_idx=0
+        fi
+    fi
+
+    if ((dry_run == 1)); then
+        local idx label
+        for ((idx = 0; idx < total; idx++)); do
+            ((idx == skip_idx)) && continue
+            label="${dead_names[$idx]:-(unnamed)}"
+            printf 'Would restore: %-16s %s\n' "$label" "${dead_dirs[$idx]:-$HOME}"
+        done
+        return 0
+    fi
+
+    # Delete stale files BEFORE spawning replacements to prevent any recovery loop
+    rm -f -- "${dead_files[@]}"
+
+    local restored=0 idx
+    for ((idx = 0; idx < total; idx++)); do
+        ((idx == skip_idx)) && continue
+        tab_name="${dead_names[$idx]}"
+        tab_dir="${dead_dirs[$idx]}"
+
+        local -a args=(-b -q)
+        if [[ -n "$tab_name" ]]; then
+            args+=(-n "$tab_name")
+        fi
+        if [[ -n "$tab_dir" && -d "$tab_dir" ]]; then
+            args+=(-d "$tab_dir")
+        fi
+
+        if cmd_new_tab "${args[@]}"; then
+            restored=$((restored + 1))
+            sleep 0.15
+        fi
+    done
+
+    if ((quiet == 0 && restored > 0)); then
+        printf 'Restored %d killed tab(s) in background.\n' "$restored"
+    elif ((quiet == 0 && auto_mode == 0)); then
+        printf 'No killed tabs to recover.\n'
+    fi
+}
+
+cmd_reset() {
+    local prefix="${PREFIX:-/data/data/com.termux/files/usr}"
+    local profile_hook="${prefix}/etc/profile.d/termux-new-tab.sh"
+    local props_file="${HOME}/.termux/termux.properties"
+    local cache_dir="${HOME}/.cache/termux-new-tab"
+
+    if [[ -f "$profile_hook" ]]; then
+        rm -f -- "$profile_hook"
+        printf 'Removed %s\n' "$profile_hook"
+    fi
+
+    if [[ -f "$props_file" ]] && grep -q '^# >>> termux-new-tab >>>$' "$props_file"; then
+        local tmp_props
+        tmp_props="$(mktemp "${TMPDIR:-${prefix}/tmp}/termux-props.XXXXXX")"
+        awk '
+            /^# >>> termux-new-tab >>>$/ { skip = 1; next }
+            /^# <<< termux-new-tab <<<$/ { skip = 0; next }
+            !skip { print }
+        ' "$props_file" > "$tmp_props"
+        mv -f -- "$tmp_props" "$props_file"
+        printf 'Reverted %s to defaults\n' "$props_file"
+        if command -v termux-reload-settings >/dev/null 2>&1; then
+            termux-reload-settings 2>/dev/null || true
+        fi
+    fi
+
+    if [[ -d "$cache_dir" ]]; then
+        rm -rf -- "$cache_dir"
+    fi
+
+    printf 'Reverted Termux optimizations to stock defaults (termux new-tab is still installed).\n'
+}
+
 main() {
     if (($# == 0)); then
         usage
@@ -279,6 +475,12 @@ main() {
     case "$subcmd" in
         new-tab|nt|tab)
             cmd_new_tab "$@"
+            ;;
+        recover)
+            cmd_recover "$@"
+            ;;
+        reset|revert)
+            cmd_reset "$@"
             ;;
         -h|--help|help)
             usage
