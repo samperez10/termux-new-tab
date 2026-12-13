@@ -1,0 +1,295 @@
+#!/data/data/com.termux/files/usr/bin/env bash
+set -euo pipefail
+
+VERSION="1.0.0"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  termux new-tab [options] [-- <command> [args...]]
+  termux --help | --version
+
+Subcommands:
+  new-tab, nt, tab    Open a new Termux tab (bypasses the 8-tab UI limit)
+  help                Show this help message
+  version             Show version
+
+Options for new-tab:
+  -n, --name <title>     Set custom tab name in the sidebar
+  -d, --dir <path>       Start the new tab in a specific directory
+  -b, --background       Create tab in sidebar without switching to it
+      --no-switch        Alias for --background
+  -c, --count <N>        Open N tabs at once (default: 1)
+  -r, --reuse            With --name, reuse existing tab of the same name
+      --failsafe         Open a failsafe session
+  -q, --quiet            Suppress output on success
+  -h, --help             Show this help message
+
+Examples:
+  termux new-tab
+  termux new-tab -n "server"
+  termux new-tab -b -n "worker"
+  termux new-tab -c 3
+  termux new-tab -d ~/projects/my-app -n "my-app"
+  termux new-tab -n "logs" --reuse
+  termux new-tab -n "monitor" -- top
+EOF
+}
+
+die() {
+    printf 'termux: error: %s\n' "$*" >&2
+    exit 1
+}
+
+escape_esa_item() {
+    local val="$1"
+    val="${val//,/\\,}"
+    printf '%s' "$val"
+}
+
+join_esa_args() {
+    local out="" item escaped
+    for item in "$@"; do
+        escaped="$(escape_esa_item "$item")"
+        if [[ -z "$out" ]]; then
+            out="$escaped"
+        else
+            out="${out},${escaped}"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+resolve_user_id() {
+    local uid="${TERMUX__USER_ID:-0}"
+    case "$uid" in
+        ''|*[!0-9]*|0[0-9]*) uid="0" ;;
+    esac
+    printf '%s' "$uid"
+}
+
+cmd_new_tab() {
+    local name=""
+    local target_dir=""
+    local session_action="2"
+    local count=1
+    local reuse=0
+    local failsafe=0
+    local quiet=0
+    local -a exec_cmd=()
+
+    while (($# > 0)); do
+        case "$1" in
+            -n|--name)
+                (($# >= 2)) || die "option '$1' requires an argument"
+                name="$2"
+                shift 2
+                ;;
+            --name=*)
+                name="${1#*=}"
+                shift
+                ;;
+            -d|--dir)
+                (($# >= 2)) || die "option '$1' requires an argument"
+                target_dir="$2"
+                shift 2
+                ;;
+            --dir=*)
+                target_dir="${1#*=}"
+                shift
+                ;;
+            -b|--background|--no-switch)
+                session_action="3"
+                shift
+                ;;
+            -c|--count)
+                (($# >= 2)) || die "option '$1' requires an argument"
+                count="$2"
+                shift 2
+                ;;
+            --count=*)
+                count="${1#*=}"
+                shift
+                ;;
+            -r|--reuse)
+                reuse=1
+                shift
+                ;;
+            --failsafe)
+                failsafe=1
+                shift
+                ;;
+            -q|--quiet)
+                quiet=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                exec_cmd=("$@")
+                break
+                ;;
+            -*)
+                die "unknown option '$1' (run 'termux --help' for usage)"
+                ;;
+            *)
+                die "unexpected argument '$1' (use '-- $1' to run a command in the new tab)"
+                ;;
+        esac
+    done
+
+    command -v am >/dev/null 2>&1 || die "'am' command not found (must be run inside Termux)"
+
+    case "$count" in
+        ''|*[!0-9]*|0) die "--count must be a positive integer (got '$count')" ;;
+    esac
+
+    if ((reuse == 1)) && [[ -z "$name" ]]; then
+        die "--reuse requires --name <title>"
+    fi
+
+    local abs_dir=""
+    if [[ -n "$target_dir" ]]; then
+        [[ -d "$target_dir" ]] || die "directory not found: $target_dir"
+        abs_dir="$(cd -- "$target_dir" && pwd)"
+    fi
+
+    local pkg="${TERMUX_APP__PACKAGE_NAME:-com.termux}"
+    local user_id
+    user_id="$(resolve_user_id)"
+    local prefix="${PREFIX:-/data/data/com.termux/files/usr}"
+    local bash_bin="${prefix}/bin/bash"
+
+    local data_uri=""
+    local esa_args=""
+
+    if ((${#exec_cmd[@]} > 0)); then
+        local cmd_bin="${exec_cmd[0]}"
+        local resolved_bin=""
+        if [[ "$cmd_bin" == */* ]]; then
+            if [[ -x "$cmd_bin" && ! -d "$cmd_bin" ]]; then
+                resolved_bin="$(cd -- "$(dirname -- "$cmd_bin")" && printf '%s/%s' "$(pwd)" "$(basename -- "$cmd_bin")")"
+            fi
+        else
+            local found
+            found="$(type -P -- "$cmd_bin" 2>/dev/null || true)"
+            if [[ -n "$found" && -x "$found" ]]; then
+                resolved_bin="$found"
+            fi
+        fi
+
+        if [[ -n "$resolved_bin" ]]; then
+            data_uri="file://${resolved_bin}"
+            if ((${#exec_cmd[@]} > 1)); then
+                esa_args="$(join_esa_args "${exec_cmd[@]:1}")"
+            fi
+        else
+            # Fallback to login bash for shell builtins, aliases, or expressions
+            data_uri="file://${bash_bin}"
+            local quoted_cmd=""
+            printf -v quoted_cmd '%q ' "${exec_cmd[@]}"
+            esa_args="$(join_esa_args "-lc" "${quoted_cmd% }")"
+        fi
+    elif [[ -n "$abs_dir" && "$failsafe" -eq 0 && -x "$bash_bin" ]]; then
+        # Launch interactive bash that sources profile/bashrc then lands in abs_dir
+        # (preserves custom --dir even when ~/.bashrc has a default 'cd' line)
+        data_uri="file://${bash_bin}"
+        local rc_helper='target="$1"; bash --rcfile <(printf "[ -r %q ] && . %q; cd -- %q" "$PREFIX/etc/profile" "$PREFIX/etc/profile" "$target") -i'
+        esa_args="$(join_esa_args "-c" "$rc_helper" "_" "$abs_dir")"
+    fi
+
+    local i tab_name am_out
+    for ((i = 1; i <= count; i++)); do
+        tab_name="$name"
+        if [[ -n "$name" && "$count" -gt 1 && "$reuse" -eq 0 ]]; then
+            tab_name="${name}-${i}"
+        fi
+
+        local -a am_cmd=(
+            am startservice
+            --user "$user_id"
+            -a "${pkg}.service_execute"
+            --es "${pkg}.execute.session_action" "$session_action"
+        )
+
+        if [[ -n "$data_uri" ]]; then
+            am_cmd+=(-d "$data_uri")
+        fi
+
+        if [[ -n "$esa_args" ]]; then
+            am_cmd+=(--esa "${pkg}.execute.arguments" "$esa_args")
+        fi
+
+        if [[ -n "$abs_dir" ]]; then
+            am_cmd+=(--es "${pkg}.execute.cwd" "$abs_dir")
+        fi
+
+        if [[ -n "$tab_name" ]]; then
+            am_cmd+=(--es "${pkg}.execute.shell_name" "$tab_name")
+        fi
+
+        if ((reuse == 1)); then
+            am_cmd+=(--es "${pkg}.execute.shell_create_mode" "no-shell-with-name")
+        fi
+
+        if ((failsafe == 1)); then
+            am_cmd+=(--ez "${pkg}.app.failsafe_session" "true")
+        fi
+
+        am_cmd+=("${pkg}/com.termux.app.TermuxService")
+
+        if ! am_out="$("${am_cmd[@]}" 2>&1)"; then
+            die "failed to start TermuxService: ${am_out}"
+        fi
+
+        if printf '%s\n' "$am_out" | grep -qiE '^(Error:|java\.lang\.|Exception)'; then
+            die "TermuxService returned error: ${am_out}"
+        fi
+
+        if ((i < count)); then
+            sleep 0.15
+        fi
+    done
+
+    if ((quiet == 0)); then
+        if ((count == 1)); then
+            if [[ -n "$name" ]]; then
+                printf 'Opened tab "%s"\n' "$name"
+            else
+                printf 'Opened new tab\n'
+            fi
+        else
+            printf 'Opened %d new tabs\n' "$count"
+        fi
+    fi
+}
+
+main() {
+    if (($# == 0)); then
+        usage
+        exit 0
+    fi
+
+    local subcmd="$1"
+    shift
+
+    case "$subcmd" in
+        new-tab|nt|tab)
+            cmd_new_tab "$@"
+            ;;
+        -h|--help|help)
+            usage
+            ;;
+        -v|--version|version)
+            printf 'termux %s\n' "$VERSION"
+            ;;
+        *)
+            die "unknown command '$subcmd' (try 'termux new-tab' or 'termux --help')"
+            ;;
+    esac
+}
+
+main "$@"
